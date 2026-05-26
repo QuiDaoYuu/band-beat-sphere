@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OBS 心率叠加</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: transparent;
+    height: 100vh;
+    width: 100vw;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .heart-icon {
+    font-size: 80px;
+    display: inline-block;
+    line-height: 1;
+    color: var(--main-color);
+    filter: drop-shadow(0 0 24px rgba(var(--main-rgb), 0.7));
+    transition: filter 1.5s ease;
+  }
+
+  .heart-icon.dim {
+    filter: drop-shadow(0 0 0px transparent);
+  }
+
+  .bpm-value {
+    font-size: 120px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    margin-top: 4px;
+    color: var(--main-color);
+    text-shadow: 0 0 40px rgba(var(--main-rgb), 0.35), 0 0 80px rgba(var(--main-rgb), 0.12);
+    transition: color 0.8s, text-shadow 0.8s;
+  }
+
+  .bpm-value.empty {
+    color: var(--empty-color);
+    text-shadow: none;
+  }
+
+  .bpm-label {
+    font-size: 20px;
+    color: var(--label-color);
+    letter-spacing: 4px;
+  }
+
+  .status {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 12px;
+    color: var(--label-color);
+    transition: opacity 0.6s;
+  }
+
+  .status.hidden {
+    opacity: 0;
+  }
+
+  .status-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+
+  .status-dot.connected { background: var(--main-color); box-shadow: 0 0 6px var(--main-color); }
+  .status-dot.disconnected { background: var(--dim-color); }
+</style>
+</head>
+<body>
+<div class="heart-icon dim" id="heartIcon">❤</div>
+<div class="bpm-value empty" id="bpm">--</div>
+<div class="bpm-label">BPM</div>
+<div class="status" id="statusBar">
+  <span class="status-dot disconnected" id="statusDot"></span>
+  <span id="statusMsg">未连接</span>
+</div>
+
+<script>
+// === 颜色预设系统 ===
+const COLOR_PRESETS = {
+  space:   { name: '深邃星空', primary: '#5b6682', palette: ['#5b6682'] },
+  pink:    { name: '粉红',     primary: '#ff6b9d', palette: ['#ff6b9d'] },
+  aurora:  { name: '极光绿',   primary: '#4ade80', palette: ['#4ade80'] },
+  ember:   { name: '暖橙',     primary: '#fb923c', palette: ['#fb923c'] },
+  ice:     { name: '冰蓝',     primary: '#38bdf8', palette: ['#38bdf8'] },
+  purple:  { name: '紫罗兰',   primary: '#a78bfa', palette: ['#a78bfa'] },
+  sunset:  { name: '日落',     primary: '#f97316', palette: ['#f97316', '#ec4899', '#a855f7'] },
+  ocean:   { name: '海洋',     primary: '#06b6d4', palette: ['#06b6d4', '#3b82f6', '#1d4e89'] },
+  forest:  { name: '森林',     primary: '#22c55e', palette: ['#22c55e', '#84cc16', '#14532d'] },
+  lava:    { name: '熔岩',     primary: '#ef4444', palette: ['#ef4444', '#f97316', '#facc15'] },
+  galaxy:  { name: '银河',     primary: '#818cf8', palette: ['#818cf8', '#a78bfa', '#38bdf8', '#f472b6'] },
+  sunrise: { name: '晨曦',     primary: '#fbbf24', palette: ['#fbbf24', '#fb923c', '#f97316', '#ef4444'] },
+  neon:    { name: '霓虹',     primary: '#f472b6', palette: ['#f472b6', '#38bdf8', '#a78bfa', '#4ade80'] },
+};
+
+function hexToRgb(hex) {
+  return {
+    r: parseInt(hex.slice(1,3), 16),
+    g: parseInt(hex.slice(3,5), 16),
+    b: parseInt(hex.slice(5,7), 16),
+  };
+}
+
+function applyColorPreset(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  const root = document.documentElement;
+  root.style.setProperty('--main-color', hex);
+  root.style.setProperty('--main-rgb', `${r},${g},${b}`);
+  root.style.setProperty('--dim-color', `#${[r,g,b].map(c => Math.round(c*0.35).toString(16).padStart(2,'0')).join('')}`);
+  root.style.setProperty('--label-color', `#${[r,g,b].map(c => Math.round(c*0.45).toString(16).padStart(2,'0')).join('')}`);
+  root.style.setProperty('--empty-color', `#${[r,g,b].map(c => Math.round(c*0.2).toString(16).padStart(2,'0')).join('')}`);
+}
+
+const params = new URLSearchParams(location.search);
+const presetKey = params.get('preset') || 'pink';
+const preset = COLOR_PRESETS[presetKey] || COLOR_PRESETS.pink;
+applyColorPreset(preset.primary);
+
+const heartIcon = document.getElementById('heartIcon');
+const bpmEl = document.getElementById('bpm');
+const dotEl = document.getElementById('statusDot');
+const msgEl = document.getElementById('statusMsg');
+const statusBar = document.getElementById('statusBar');
+
+let styleSheet = null;
+let currentBpm = null;
+let hasHeartRate = false;
+let deviceAlive = false;
+
+function updateHeartbeat(bpm) {
+  if (bpm === currentBpm) return;
+  currentBpm = bpm;
+
+  const beatMs = 60000 / bpm;
+  const css = `
+    @keyframes heartbeat {
+      0%   { transform: scale(1); }
+      8%   { transform: scale(1.25); }
+      16%  { transform: scale(1); }
+      24%  { transform: scale(1.15); }
+      32%  { transform: scale(1); }
+      100% { transform: scale(1); }
+    }
+  `;
+
+  if (styleSheet) styleSheet.remove();
+  styleSheet = document.createElement('style');
+  styleSheet.textContent = css;
+  document.head.appendChild(styleSheet);
+
+  heartIcon.style.animation = `heartbeat ${beatMs}ms ease-in-out infinite`;
+}
+
+function updateUI() {
+  const alive = deviceAlive && hasHeartRate;
+  if (alive) {
+    heartIcon.classList.remove('dim');
+    heartIcon.style.animationPlayState = 'running';
+    bpmEl.classList.remove('empty');
+  } else {
+    heartIcon.classList.add('dim');
+    heartIcon.style.animationPlayState = 'paused';
+    bpmEl.textContent = '--';
+    bpmEl.classList.add('empty');
+    statusBar.classList.remove('hidden');
+  }
+}
+
+let ws;
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+
+  ws.onmessage = (e) => {
+    const data = JSON.parse(e.data);
+
+    if (data.type === 'heart_rate') {
+      hasHeartRate = true;
+      bpmEl.textContent = data.bpm;
+      bpmEl.classList.remove('empty');
+      updateHeartbeat(data.bpm);
+    }
+
+    if (data.type === 'status') {
+      dotEl.className = 'status-dot ' + data.status;
+      msgEl.textContent = data.message;
+
+      if (data.status === 'connected') {
+        deviceAlive = true;
+        statusBar.classList.add('hidden');
+      } else {
+        deviceAlive = false;
+        hasHeartRate = false;
+        statusBar.classList.remove('hidden');
+        updateUI();
+      }
+    }
+  };
+
+  ws.onclose = () => {
+    deviceAlive = false;
+    hasHeartRate = false;
+    updateUI();
+    dotEl.className = 'status-dot disconnected';
+    msgEl.textContent = '连接断开，3秒后重连...';
+    setTimeout(connect, 3000);
+  };
+
+  ws.onerror = () => ws.close();
+}
+
+connect();
+</script>
+</body>
+</html>

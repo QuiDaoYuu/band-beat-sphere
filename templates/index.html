@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>小米手环心率监测</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #000;
+    overflow: hidden;
+    height: 100vh;
+    width: 100vw;
+  }
+
+  #particle-canvas {
+    position: fixed;
+    inset: 0;
+    z-index: 1;
+  }
+
+  .overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .heart-icon {
+    font-size: 64px;
+    display: inline-block;
+    line-height: 1;
+    color: var(--main-color);
+    filter: drop-shadow(0 0 20px rgba(var(--main-rgb), 0.35));
+    transition: filter 1.5s ease;
+  }
+
+  .heart-icon.dim {
+    filter: drop-shadow(0 0 0px transparent);
+  }
+
+  .bpm-value {
+    font-size: 160px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    margin: 8px 0 0;
+    color: var(--main-color);
+    text-shadow: 0 0 50px rgba(var(--main-rgb), 0.25), 0 0 100px rgba(var(--main-rgb), 0.08);
+  }
+
+  .bpm-value.empty {
+    color: var(--empty-color);
+    text-shadow: none;
+  }
+
+  .bpm-label {
+    font-size: 24px;
+    color: var(--label-color);
+    letter-spacing: 6px;
+  }
+
+  .status {
+    position: fixed;
+    bottom: 32px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 3;
+    font-size: 14px;
+    color: var(--label-color);
+    transition: opacity 0.6s;
+  }
+
+  .status.hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .status-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 8px;
+  }
+
+  .status-dot.connected { background: var(--main-color); box-shadow: 0 0 8px var(--main-color); }
+  .status-dot.scanning { background: #f59e0b; animation: blink 0.8s infinite; }
+  .status-dot.connecting { background: #f59e0b; animation: blink 0.4s infinite; }
+  .status-dot.disconnected { background: var(--dim-color); }
+
+  @keyframes blink {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.2; }
+  }
+</style>
+</head>
+<body>
+<div id="particle-canvas"></div>
+<div class="overlay">
+  <div class="heart-icon" id="heartIcon">❤</div>
+  <div class="bpm-value empty" id="bpm">--</div>
+  <div class="bpm-label">BPM</div>
+</div>
+<div class="status">
+  <span class="status-dot disconnected" id="statusDot"></span>
+  <span id="statusMsg">未连接</span>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+// === 颜色预设系统 ===
+// palette 中的颜色随机分配给粒子，primary 用于 UI 文字/辉光
+const COLOR_PRESETS = {
+  space:   { name: '深邃星空', primary: '#5b6682', palette: ['#5b6682'] },
+  pink:    { name: '粉红',     primary: '#ff6b9d', palette: ['#ff6b9d'] },
+  aurora:  { name: '极光绿',   primary: '#4ade80', palette: ['#4ade80'] },
+  ember:   { name: '暖橙',     primary: '#fb923c', palette: ['#fb923c'] },
+  ice:     { name: '冰蓝',     primary: '#38bdf8', palette: ['#38bdf8'] },
+  purple:  { name: '紫罗兰',   primary: '#a78bfa', palette: ['#a78bfa'] },
+  sunset:  { name: '日落',     primary: '#f97316', palette: ['#f97316', '#ec4899', '#a855f7'] },
+  ocean:   { name: '海洋',     primary: '#06b6d4', palette: ['#06b6d4', '#3b82f6', '#1d4e89'] },
+  forest:  { name: '森林',     primary: '#22c55e', palette: ['#22c55e', '#84cc16', '#14532d'] },
+  lava:    { name: '熔岩',     primary: '#ef4444', palette: ['#ef4444', '#f97316', '#facc15'] },
+  galaxy:  { name: '银河',     primary: '#818cf8', palette: ['#818cf8', '#a78bfa', '#38bdf8', '#f472b6'] },
+  sunrise: { name: '晨曦',     primary: '#fbbf24', palette: ['#fbbf24', '#fb923c', '#f97316', '#ef4444'] },
+  neon:    { name: '霓虹',     primary: '#f472b6', palette: ['#f472b6', '#38bdf8', '#a78bfa', '#4ade80'] },
+};
+
+function hexToRgb(hex) {
+  return {
+    r: parseInt(hex.slice(1,3), 16),
+    g: parseInt(hex.slice(3,5), 16),
+    b: parseInt(hex.slice(5,7), 16),
+  };
+}
+
+function applyColorPreset(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  const root = document.documentElement;
+  root.style.setProperty('--main-color', hex);
+  root.style.setProperty('--main-rgb', `${r},${g},${b}`);
+  root.style.setProperty('--dim-color', `#${[r,g,b].map(c => Math.round(c*0.35).toString(16).padStart(2,'0')).join('')}`);
+  root.style.setProperty('--label-color', `#${[r,g,b].map(c => Math.round(c*0.45).toString(16).padStart(2,'0')).join('')}`);
+  root.style.setProperty('--empty-color', `#${[r,g,b].map(c => Math.round(c*0.2).toString(16).padStart(2,'0')).join('')}`);
+  return hex;
+}
+
+const params = new URLSearchParams(location.search);
+const presetKey = params.get('preset') || 'space';
+const preset = COLOR_PRESETS[presetKey] || COLOR_PRESETS.space;
+const PRIMARY_COLOR = applyColorPreset(preset.primary);
+const PALETTE = preset.palette;
+
+// === 动画预设 ===
+function easeInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+const ANIM_PRESETS = {
+  tidal: {
+    name: '潮汐',
+    interval: 5.2,
+    minSpread: 8.0,
+    maxSpread: 16.0,
+    smooth: 0.03,
+    rotationSpeed: 0.06,
+    spreadFn: (phase, min, max) => {
+      if (phase < 0.4) {
+        const t = easeInOutCubic(phase / 0.4);
+        return min + (max - min) * t;
+      } else {
+        const t = easeInOutCubic((phase - 0.4) / 0.6);
+        return max - (max - min) * t;
+      }
+    },
+  },
+  pulse: {
+    name: '脉冲',
+    interval: 2.5,
+    minSpread: 6.0,
+    maxSpread: 20.0,
+    smooth: 0.05,
+    rotationSpeed: 0.03,
+    spreadFn: (phase, min, max) => {
+      if (phase < 0.12) {
+        const t = easeInOutCubic(phase / 0.12);
+        return min + (max - min) * t;
+      } else {
+        const t = (phase - 0.12) / 0.88;
+        return max - (max - min) * t * t;
+      }
+    },
+  },
+  breathe: {
+    name: '匀速呼吸',
+    interval: 4.0,
+    minSpread: 7.0,
+    maxSpread: 15.0,
+    smooth: 0.04,
+    rotationSpeed: 0.05,
+    spreadFn: (phase, min, max) => {
+      const t = (Math.sin(phase * Math.PI * 2 - Math.PI / 2) + 1) / 2;
+      return min + (max - min) * t;
+    },
+  },
+  shimmer: {
+    name: '闪烁',
+    interval: 1.8,
+    minSpread: 9.0,
+    maxSpread: 13.0,
+    smooth: 0.12,
+    rotationSpeed: 0.08,
+    spreadFn: (phase, min, max) => {
+      const t = (Math.sin(phase * Math.PI * 2) + Math.sin(phase * Math.PI * 5) * 0.3 + 1.3) / 2.6;
+      return min + (max - min) * Math.max(0, Math.min(1, t));
+    },
+  },
+  surge: {
+    name: '涌动',
+    interval: 6.0,
+    minSpread: 8.0,
+    maxSpread: 18.0,
+    smooth: 0.02,
+    rotationSpeed: 0.04,
+    spreadFn: (phase, min, max) => {
+      if (phase < 0.7) {
+        const t = phase / 0.7;
+        return min + (max - min) * t * t * 0.35;
+      } else if (phase < 0.85) {
+        const t = (phase - 0.7) / 0.15;
+        return min + (max - min) * (0.35 + easeInOutCubic(t) * 0.65);
+      } else {
+        const t = (phase - 0.85) / 0.15;
+        return min + (max - min) * (1 - easeInOutCubic(t));
+      }
+    },
+  },
+  drift: {
+    name: '漂浮',
+    interval: 8.0,
+    minSpread: 10.0,
+    maxSpread: 14.0,
+    smooth: 0.015,
+    rotationSpeed: 0.03,
+    spreadFn: (phase, min, max) => {
+      const t = (Math.sin(phase * Math.PI * 2) * 0.7 + Math.sin(phase * Math.PI * 2.7 + 1.3) * 0.3 + 1) / 2;
+      return min + (max - min) * t;
+    },
+  },
+  whisper: {
+    name: '低语',
+    interval: 7.0,
+    minSpread: 9.5,
+    maxSpread: 11.5,
+    smooth: 0.02,
+    rotationSpeed: 0.02,
+    spreadFn: (phase, min, max) => {
+      const t = (Math.sin(phase * Math.PI * 2) * 0.5 + Math.sin(phase * Math.PI * 3.3) * 0.3 + Math.sin(phase * Math.PI * 1.7 + 2) * 0.2 + 1.5) / 3;
+      return min + (max - min) * Math.max(0, Math.min(1, t));
+    },
+  },
+  lull: {
+    name: '摇篮',
+    interval: 5.0,
+    minSpread: 8.0,
+    maxSpread: 14.0,
+    smooth: 0.025,
+    rotationSpeed: 0.04,
+    spreadFn: (phase, min, max) => {
+      if (phase < 0.3) {
+        const t = easeInOutCubic(phase / 0.3);
+        return min + (max - min) * t * 0.6;
+      } else if (phase < 0.5) {
+        const t = (phase - 0.3) / 0.2;
+        return min + (max - min) * (0.6 + easeInOutCubic(t) * 0.4);
+      } else {
+        const t = easeInOutCubic((phase - 0.5) / 0.5);
+        return max - (max - min) * t;
+      }
+    },
+  },
+  ripple: {
+    name: '涟漪',
+    interval: 3.5,
+    minSpread: 8.5,
+    maxSpread: 13.5,
+    smooth: 0.06,
+    rotationSpeed: 0.04,
+    spreadFn: (phase, min, max) => {
+      const base = (Math.sin(phase * Math.PI * 2 - Math.PI / 2) + 1) / 2;
+      const ripple1 = Math.sin(phase * Math.PI * 6) * Math.exp(-phase * 3) * 0.4;
+      const ripple2 = Math.sin(phase * Math.PI * 6 + 1.5) * Math.exp(-(phase > 0.3 ? phase - 0.3 : 0) * 3) * 0.3;
+      const t = Math.max(0, Math.min(1, base + ripple1 + ripple2));
+      return min + (max - min) * t;
+    },
+  },
+  cosmic: {
+    name: '宇宙',
+    interval: 10.0,
+    minSpread: 7.0,
+    maxSpread: 17.0,
+    smooth: 0.01,
+    rotationSpeed: 0.02,
+    spreadFn: (phase, min, max) => {
+      const t = (Math.sin(phase * Math.PI * 2 - Math.PI / 2) + 1) / 2;
+      const ease = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+      return min + (max - min) * ease;
+    },
+  },
+};
+
+const animKey = params.get('anim') || 'tidal';
+const animPreset = ANIM_PRESETS[animKey] || ANIM_PRESETS.tidal;
+const ANIM_SPEED = parseFloat(params.get('speed')) || 0.8;  // 全局周期倍率，<1 慢放，>1 快放
+
+// === Three.js 粒子系统 ===
+const PARTICLE_COUNT = parseInt(params.get('count')) || 15000;
+const container = document.getElementById('particle-canvas');
+const CAM_FOV = parseFloat(params.get('fov')) || 50;
+const CAM_Y = parseFloat(params.get('camy')) || 0.3;
+const CAM_Z = parseFloat(params.get('camz')) || 7;
+const PIXEL_RATIO_CAP = parseFloat(params.get('pixelratio')) || 2;
+
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(CAM_FOV, window.innerWidth / window.innerHeight, 0.5, 30);
+camera.position.set(0, CAM_Y, CAM_Z);
+camera.lookAt(0, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, PIXEL_RATIO_CAP));
+container.appendChild(renderer.domElement);
+
+// 发光粒子纹理
+function createGlowTexture() {
+  const size = 64;
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.04, 'rgba(255,255,255,0.95)');
+  g.addColorStop(0.15, 'rgba(255,255,255,0.7)');
+  g.addColorStop(0.4, 'rgba(255,255,255,0.15)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  return new THREE.CanvasTexture(c);
+}
+
+const geometry = new THREE.BufferGeometry();
+const positionsArr = new Float32Array(PARTICLE_COUNT * 3);
+const colorsArr = new Float32Array(PARTICLE_COUNT * 3);
+geometry.setAttribute('position', new THREE.BufferAttribute(positionsArr, 3));
+geometry.setAttribute('color', new THREE.BufferAttribute(colorsArr, 3));
+
+const PARTICLE_SIZE = parseFloat(params.get('size')) || 0.18;
+const TARGET_OPACITY = parseFloat(params.get('opacity')) || 0.95;
+
+const material = new THREE.PointsMaterial({
+  size: PARTICLE_SIZE,
+  map: createGlowTexture(),
+  vertexColors: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  transparent: true,
+  opacity: TARGET_OPACITY,
+});
+
+const particles = new THREE.Points(geometry, material);
+const particleGroup = new THREE.Group();
+particleGroup.add(particles);
+scene.add(particleGroup);
+
+// === 球体形状生成 ===
+function generateSphere(count) {
+  const pts = [];
+  for (let i = 0; i < count; i++) {
+    const theta = Math.random() * Math.PI * 2;
+    const phi = Math.acos(2 * Math.random() - 1);
+    const r = 1.2 * Math.cbrt(Math.random()); // 体积均匀分布
+    pts.push({
+      x: Math.sin(phi) * Math.cos(theta) * r,
+      y: Math.cos(phi) * r,
+      z: Math.sin(phi) * Math.sin(theta) * r,
+    });
+  }
+  return pts;
+}
+
+// === 初始化粒子 ===
+const sphereTargets = generateSphere(PARTICLE_COUNT);
+
+const paletteColors = PALETTE.map(c => new THREE.Color(c));
+const ca = geometry.attributes.color;
+for (let i = 0; i < PARTICLE_COUNT; i++) {
+  const base = paletteColors[Math.floor(Math.random() * paletteColors.length)];
+  const o = (Math.random() - 0.5) * 0.12;
+  ca.setXYZ(i,
+    Math.max(0, Math.min(1, base.r + o)),
+    Math.max(0, Math.min(1, base.g + o)),
+    Math.max(0, Math.min(1, base.b + o))
+  );
+}
+ca.needsUpdate = true;
+
+const pa = geometry.attributes.position;
+for (let i = 0; i < PARTICLE_COUNT; i++) {
+  pa.setXYZ(i, sphereTargets[i].x, sphereTargets[i].y, sphereTargets[i].z);
+}
+pa.needsUpdate = true;
+
+// === 粒子连线系统 ===
+const LINE_ENABLED = (params.get('lines') || 'false') === 'true';
+const NODE_COUNT = parseInt(params.get('nodes')) || 250;
+const MAX_LINES = parseInt(params.get('maxLines')) || 3000;
+const LINE_DIST_EXPAND = parseFloat(params.get('lineExpand')) || 2.5;
+const LINE_DIST_CONTRACT = parseFloat(params.get('lineContract')) || 1.8;
+const FADE_IN_SPEED = parseFloat(params.get('lineFadeIn')) || 2.5;
+const FADE_OUT_SPEED = parseFloat(params.get('lineFadeOut')) || 3.0;
+const LINE_OPACITY = parseFloat(params.get('lineOpacity')) || 0.6;
+
+const nodeIndices = [];
+const step = Math.floor(PARTICLE_COUNT / NODE_COUNT);
+for (let i = 0; i < NODE_COUNT; i++) {
+  nodeIndices.push(i * step);
+}
+
+const lineGeo = new THREE.BufferGeometry();
+const linePositions = new Float32Array(MAX_LINES * 12);
+const lineColors = new Float32Array(MAX_LINES * 12);
+lineGeo.setAttribute('position', new THREE.BufferAttribute(linePositions, 3));
+lineGeo.setAttribute('color', new THREE.BufferAttribute(lineColors, 3));
+lineGeo.setDrawRange(0, 0);
+
+const lineMat = new THREE.LineBasicMaterial({
+  vertexColors: true,
+  blending: THREE.AdditiveBlending,
+  depthWrite: false,
+  transparent: true,
+  opacity: LINE_OPACITY,
+});
+
+const lines = new THREE.LineSegments(lineGeo, lineMat);
+particleGroup.add(lines);
+
+const brightCol = new THREE.Color(PRIMARY_COLOR);
+const dimCol = new THREE.Color(PRIMARY_COLOR).multiplyScalar(0.15);
+
+const pairAges = new Map();   // key → { age, dying }
+let prevSpread = 0;
+
+function updateLines(spread, dt) {
+  if (!LINE_ENABLED) {
+    lineGeo.setDrawRange(0, 0);
+    return;
+  }
+
+  const expanding = spread >= prevSpread;
+  prevSpread = spread;
+
+  const worldPos = [];
+  for (let i = 0; i < NODE_COUNT; i++) {
+    const idx = nodeIndices[i];
+    worldPos.push({
+      x: sphereTargets[idx].x * spread,
+      y: sphereTargets[idx].y * spread,
+      z: sphereTargets[idx].z * spread,
+    });
+  }
+
+  const inRange = new Set();
+
+  for (let i = 0; i < NODE_COUNT; i++) {
+    for (let j = i + 1; j < NODE_COUNT; j++) {
+      const dx = worldPos[i].x - worldPos[j].x;
+      const dy = worldPos[i].y - worldPos[j].y;
+      const dz = worldPos[i].z - worldPos[j].z;
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      const key = `${i}-${j}`;
+
+      const threshold = expanding ? LINE_DIST_EXPAND : LINE_DIST_CONTRACT;
+      if (dist < threshold) {
+        inRange.add(key);
+        if (!pairAges.has(key)) {
+          pairAges.set(key, { age: 0, dying: false });
+        } else {
+          const p = pairAges.get(key);
+          if (p.dying) p.dying = false;
+        }
+      }
+    }
+  }
+
+  // 标记超出范围的连线为 dying
+  for (const [key, p] of pairAges) {
+    if (!inRange.has(key) && !p.dying) {
+      p.dying = true;
+    }
+  }
+
+  // 更新 age
+  for (const [key, p] of pairAges) {
+    if (p.dying) {
+      p.age -= FADE_OUT_SPEED * dt;
+    } else {
+      p.age = Math.min(1, p.age + FADE_IN_SPEED * dt);
+    }
+  }
+
+  // 清理完全消失的连线
+  for (const [key, p] of pairAges) {
+    if (p.dying && p.age <= 0) pairAges.delete(key);
+  }
+
+  // 收集需要渲染的连线（age > 0）
+  const activePairs = [];
+  for (const [key, p] of pairAges) {
+    if (p.age > 0.001 && activePairs.length < MAX_LINES) {
+      const [i, j] = key.split('-').map(Number);
+      activePairs.push({ i, j, age: p.age });
+    }
+  }
+
+  // 写入几何体
+  for (let k = 0; k < activePairs.length; k++) {
+    const { i, j, age } = activePairs[k];
+    const ax = worldPos[i].x, ay = worldPos[i].y, az = worldPos[i].z;
+    const bx = worldPos[j].x, by = worldPos[j].y, bz = worldPos[j].z;
+    const mx = (ax + bx) / 2, my = (ay + by) / 2, mz = (az + bz) / 2;
+    const off = k * 12;
+
+    linePositions[off] = ax; linePositions[off+1] = ay; linePositions[off+2] = az;
+    linePositions[off+3] = mx; linePositions[off+4] = my; linePositions[off+5] = mz;
+    linePositions[off+6] = mx; linePositions[off+7] = my; linePositions[off+8] = mz;
+    linePositions[off+9] = bx; linePositions[off+10] = by; linePositions[off+11] = bz;
+
+    const br = brightCol.r * age, bg = brightCol.g * age, bb = brightCol.b * age;
+    const dr = dimCol.r * age, dg = dimCol.g * age, db = dimCol.b * age;
+
+    lineColors[off] = br; lineColors[off+1] = bg; lineColors[off+2] = bb;
+    lineColors[off+3] = dr; lineColors[off+4] = dg; lineColors[off+5] = db;
+    lineColors[off+6] = dr; lineColors[off+7] = dg; lineColors[off+8] = db;
+    lineColors[off+9] = br; lineColors[off+10] = bg; lineColors[off+11] = bb;
+  }
+
+  for (let k = activePairs.length * 12; k < MAX_LINES * 12; k++) {
+    linePositions[k] = 0;
+    lineColors[k] = 0;
+  }
+
+  lineGeo.attributes.position.needsUpdate = true;
+  lineGeo.attributes.color.needsUpdate = true;
+  lineGeo.setDrawRange(0, activePairs.length * 4);
+}
+
+// === 动画状态 ===
+let beatPhase = 0;
+let smoothedSpread = 1.0;
+let hasHeartRate = false;
+let deviceAlive = false;
+let wasAlive = false;
+let fadeStart = 0;
+const FADE_DURATION = parseFloat(params.get('fade')) || 2.5;
+
+// === 动画循环 ===
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.1);
+  const now = performance.now();
+  const alive = deviceAlive && hasHeartRate;
+
+  if (alive) {
+    if (!wasAlive) {
+      wasAlive = true;
+      fadeStart = now;
+      heartIcon.classList.remove('dim');
+      heartIcon.style.animationPlayState = 'running';
+      bpmEl.classList.remove('empty');
+    }
+    // 渐入过渡
+    if (fadeStart > 0) {
+      const elapsed = (now - fadeStart) / 1000;
+      const t = Math.min(elapsed / FADE_DURATION, 1);
+      material.opacity = TARGET_OPACITY * easeInOutCubic(t);
+      if (t >= 1) fadeStart = 0;
+    }
+    beatPhase += dt * ANIM_SPEED / animPreset.interval;
+    if (beatPhase >= 1) beatPhase -= Math.floor(beatPhase);
+    const targetSpread = animPreset.spreadFn(beatPhase, animPreset.minSpread, animPreset.maxSpread);
+    smoothedSpread += (targetSpread - smoothedSpread) * animPreset.smooth;
+    particleGroup.rotation.y += dt * animPreset.rotationSpeed * ANIM_SPEED;
+  } else {
+    if (wasAlive) {
+      wasAlive = false;
+      fadeStart = now;
+      heartIcon.classList.add('dim');
+      heartIcon.style.animationPlayState = 'paused';
+      bpmEl.textContent = '--';
+      bpmEl.classList.add('empty');
+    }
+    if (fadeStart > 0) {
+      const elapsed = (now - fadeStart) / 1000;
+      const t = Math.min(elapsed / FADE_DURATION, 1);
+      smoothedSpread += (animPreset.maxSpread - smoothedSpread) * 0.04;
+      material.opacity = TARGET_OPACITY * (1 - t);
+      if (t >= 1) fadeStart = 0;
+    }
+  }
+
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    pa.setXYZ(i,
+      sphereTargets[i].x * smoothedSpread,
+      sphereTargets[i].y * smoothedSpread,
+      sphereTargets[i].z * smoothedSpread
+    );
+  }
+  pa.needsUpdate = true;
+
+  updateLines(smoothedSpread, dt);
+
+  renderer.render(scene, camera);
+}
+
+requestAnimationFrame(animate);
+
+// === 窗口缩放 ===
+window.addEventListener('resize', () => {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+});
+
+// === 心跳图标动画 ===
+const heartIcon = document.getElementById('heartIcon');
+let styleSheet = null;
+let currentBpm = null;
+
+function updateHeartbeat(bpm) {
+  if (bpm === currentBpm) return;
+  currentBpm = bpm;
+
+  const beatMs = 60000 / bpm;
+  const css = `
+    @keyframes heartbeat {
+      0%   { transform: scale(1); }
+      8%   { transform: scale(1.25); }
+      16%  { transform: scale(1); }
+      24%  { transform: scale(1.15); }
+      32%  { transform: scale(1); }
+      100% { transform: scale(1); }
+    }
+  `;
+
+  if (styleSheet) styleSheet.remove();
+  styleSheet = document.createElement('style');
+  styleSheet.textContent = css;
+  document.head.appendChild(styleSheet);
+
+  heartIcon.style.animation = `heartbeat ${beatMs}ms ease-in-out infinite`;
+}
+
+
+// === WebSocket ===
+const bpmEl = document.getElementById('bpm');
+const dotEl = document.getElementById('statusDot');
+const msgEl = document.getElementById('statusMsg');
+const statusBar = document.querySelector('.status');
+
+let ws;
+
+function setDeviceDead() {
+  deviceAlive = false;
+  hasHeartRate = false;
+  statusBar.classList.remove('hidden');
+}
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+
+  ws.onmessage = (e) => {
+    const data = JSON.parse(e.data);
+
+    if (data.type === 'heart_rate') {
+      hasHeartRate = true;
+      bpmEl.textContent = data.bpm;
+      bpmEl.classList.remove('empty');
+      updateHeartbeat(data.bpm);
+    }
+
+    if (data.type === 'status') {
+      dotEl.className = 'status-dot ' + data.status;
+      msgEl.textContent = data.message;
+
+      if (data.status === 'connected') {
+        deviceAlive = true;
+        statusBar.classList.add('hidden');
+      } else {
+        setDeviceDead();
+      }
+    }
+  };
+
+  ws.onclose = () => {
+    setDeviceDead();
+    dotEl.className = 'status-dot disconnected';
+    msgEl.textContent = '连接断开，3秒后重连...';
+    setTimeout(connect, 3000);
+  };
+
+  ws.onerror = () => {
+    ws.close();
+  };
+}
+
+connect();
+</script>
+</body>
+</html>
